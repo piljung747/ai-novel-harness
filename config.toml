@@ -1,0 +1,20 @@
+# 실제 CLI가 설치되어 있고 각각 인증된 환경에서 --live로 실행합니다.
+[run]
+rounds = 2
+timeout_seconds = 180
+max_turns = 12
+max_prompt_chars = 80000
+narrator = "codex"
+reviewer = "claude"
+
+[providers.claude]
+executable = "claude"
+model = ""
+
+[providers.gemini]
+executable = "gemini"
+model = ""
+
+[providers.codex]
+executable = "codex"
+model = ""
