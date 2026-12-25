@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from novel_harness.engine import (
-    new_run,execute,json_read,approve,HarnessError,model_prompt,compose,
+    new_run,new_reader_run,new_revision_run,spoken_lines,execute,json_read,approve,HarnessError,model_prompt,compose,
     validate_output,parse_object,fake_response
 )
 from novel_harness.providers import decode_output,ProviderError,command
@@ -38,7 +38,7 @@ class HarnessTests(unittest.TestCase):
         p=new_run(self.root,"mock","chapter",self.brief)
         s=execute(p)
         self.assertEqual(s["status"],"review_ready")
-        self.assertEqual(len(s["completed_steps"]),8)
+        self.assertEqual(len(s["completed_steps"]),11)
         tr=json_read(p/"transcript.json")
         self.assertEqual([x["character"] for x in tr["turns"]],["claude","gemini","codex"]*2)
         self.assertEqual(tr["mode"],"mock")
@@ -78,7 +78,7 @@ class HarnessTests(unittest.TestCase):
             return fake_response(stage,provider,extra)
         result=execute(p,mocker=after)
         self.assertEqual(result["status"],"review_ready")
-        self.assertEqual(len(calls),7)
+        self.assertEqual(len(calls),10)
         self.assertEqual(calls[0],("actor","gemini"))
     def test_profile_proposals_no_canon_changes(self):
         p=new_run(self.root,"mock","profiles",None)
@@ -109,5 +109,90 @@ class HarnessTests(unittest.TestCase):
             validate_output("reviewer",{"decision":"revise","issues":[],"summary":"bad"},"claude")
         with self.assertRaises(HarnessError):
             validate_output("reviewer",{"decision":"ready","issues":[],"notes":"x","summary":"ok"},"claude")
+    def test_readers_see_only_published_text(self):
+        exports=self.root/"exports";exports.mkdir()
+        (exports/"000-old.txt").write_text("EARLIER_APPROVED_TEXT",encoding="utf-8")
+        (exports/"000-old.json").write_text(json.dumps({"chapter_number":0,"title":"old"}),encoding="utf-8")
+        (exports/"009-later.txt").write_text("LATER_CHAPTER_TEXT",encoding="utf-8")
+        (exports/"009-later.json").write_text(json.dumps({"chapter_number":9,"title":"later"}),encoding="utf-8")
+        p=new_run(self.root,"mock","chapter",self.brief)
+        ctx=json_read(p/"context.json")
+        chapter={"chapter_number":1,"title":"t","text":"DRAFT_BODY"}
+        prompts={k:model_prompt(ctx,"reader","claude",{"reader":k,"chapter":chapter}) for k in ("first","serial","layperson")}
+        for prompt in prompts.values():
+            self.assertIn("DRAFT_BODY",prompt)
+            self.assertNotIn(ctx["brief"]["target_ending"],prompt)
+            self.assertNotIn(ctx["canon"]["world.md"],prompt)
+            self.assertNotIn(ctx["characters"]["claude"],prompt)
+            self.assertNotIn("LATER_CHAPTER_TEXT",prompt)
+        self.assertIn("EARLIER_APPROVED_TEXT",prompts["serial"])
+        self.assertNotIn("EARLIER_APPROVED_TEXT",prompts["first"])
+        self.assertNotIn("EARLIER_APPROVED_TEXT",prompts["layperson"])
+    def test_reader_reports_are_advisory(self):
+        p=new_run(self.root,"mock","chapter",self.brief)
+        def flaky(stage,provider,extra):
+            if stage=="reader" and extra["reader"]=="serial":raise HarnessError("simulated reader failure")
+            return fake_response(stage,provider,extra)
+        s=execute(p,mocker=flaky)
+        self.assertEqual(s["status"],"review_ready")
+        self.assertEqual(s["readers"],{"first":"ok","serial":"failed","layperson":"ok"})
+        report=json_read(p/"readers.json")
+        self.assertTrue(report["advisory"])
+        self.assertTrue(report["readers"][0]["confusions"][0]["quote_found"])
+        self.assertTrue(report["readers"][0]["highlights"][0]["quote_found"])
+        self.assertEqual(execute(p)["readers"]["serial"],"ok")
+        self.assertEqual(json_read(p/"readers.json")["readers"][1]["versus_previous"],"same")
+    def test_reader_only_run_reuses_draft(self):
+        src=new_run(self.root,"mock","chapter",self.brief)
+        execute(src)
+        calls=[]
+        def spy(stage,provider,extra):
+            calls.append(stage)
+            return fake_response(stage,provider,extra)
+        p=new_reader_run(self.root,src)
+        s=execute(p,mocker=spy)
+        self.assertEqual((s["status"],s["source_run"],calls),("readers_ready",src.name,["reader"]*3))
+        self.assertEqual((p/"draft.txt").read_bytes(),(src/"draft.txt").read_bytes())
+        self.assertEqual(len(json_read(p/"readers.json")["readers"]),3)
+        with self.assertRaises(HarnessError):approve(self.root,p,yes=True)
+        (src/"draft.txt").write_text("tampered",encoding="utf-8")
+        with self.assertRaises(HarnessError):new_reader_run(self.root,src)
+    def test_revision_keeps_dialogue(self):
+        src=new_run(self.root,"mock","chapter",self.brief)
+        execute(src)
+        before=(src/"draft.txt").read_text(encoding="utf-8")
+        calls=[]
+        def spy(stage,provider,extra):
+            calls.append(stage)
+            if stage=="reviser":self.assertEqual(len(extra["reader_feedback"]),3)
+            return fake_response(stage,provider,extra)
+        p=new_revision_run(self.root,src)
+        s=execute(p,mocker=spy)
+        self.assertEqual((s["status"],calls),("review_ready",["reviser","reviewer"]+["reader"]*3))
+        self.assertEqual(spoken_lines((p/"draft.txt").read_text(encoding="utf-8")),spoken_lines(before))
+        self.assertTrue(json_read(p/"revision-changes.json")["changes"])
+        bad=new_revision_run(self.root,src)
+        def tamper(stage,provider,extra):
+            r=fake_response(stage,provider,extra)
+            if stage!="reviser":return r
+            v=json.loads(r.text);v["opening"]+="\n\n“새로 지어낸 대사.”"
+            t=json.dumps(v,ensure_ascii=False)
+            return type(r)(r.provider,None,t,t,0)
+        with self.assertRaises(HarnessError):execute(bad,mocker=tamper)
+        self.assertFalse((bad/"draft.txt").exists())
+        self.assertTrue((bad/"failed"/"reviser-dialogue-changed.json").exists())
+        self.assertEqual(execute(bad)["status"],"review_ready")
+    def test_reader_schema(self):
+        good={"reader":"first","retelling":"r","confusions":[{"quote":"q","reason":"w"}],"unknown_terms":[],"lost_interest":[],"questions":[]}
+        validate_output("reader",dict(good),"gemini",("first",))
+        with self.assertRaises(HarnessError):validate_output("reader",dict(good),"gemini",("serial",))
+        with self.assertRaises(HarnessError):validate_output("reader",{**good,"confusions":["q"]},"gemini",("first",))
+        with self.assertRaises(HarnessError):validate_output("reader",dict(good),"gemini",("first","interest"))
+        full={**good,"highlights":[{"quote":"q","reason":"w"}],"weakest":"x","next_chapter":"yes","next_chapter_reason":"y","pitch":"z"}
+        validate_output("reader",dict(full),"gemini",("first","interest"))
+        with self.assertRaises(HarnessError):validate_output("reader",{**full,"next_chapter":"maybe"},"gemini",("first","interest"))
+        with self.assertRaises(HarnessError):validate_output("reader",{**full,"highlights":[]},"gemini",("first","interest"))
+        with self.assertRaises(HarnessError):validate_output("reader",{**full,"reader":"serial"},"codex",("serial","interest"))
+        validate_output("reader",{**full,"reader":"serial","versus_previous":"worse","versus_previous_reason":"r"},"codex",("serial","interest"))
 
 if __name__=="__main__":unittest.main()
