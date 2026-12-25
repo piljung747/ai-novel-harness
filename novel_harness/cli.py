@@ -4,7 +4,7 @@ import argparse
 import sys
 from pathlib import Path
 from .engine import (
-    HarnessError, config_read, new_run, execute, get_run,
+    HarnessError, config_read, new_run, new_reader_run, new_revision_run, execute, get_run,
     json_read, approve, timestamp,
 )
 from .providers import ROLES, executable
@@ -23,6 +23,11 @@ def parser():
             s.add_argument("--brief",required=True,type=Path,help="Director scene brief JSON")
     s=sub.add_parser("resume",help="Resume completed steps without re-calling providers")
     s.add_argument("run_id")
+    s=sub.add_parser("read",help="Send an existing run's reviewed draft to the readers only (advisory)")
+    s.add_argument("run_id")
+    s=sub.add_parser("revise",help="Narrator rewrites narration once from reader reports; dialogue is kept exactly")
+    s.add_argument("run_id")
+    s.add_argument("--readers",metavar="RUN_ID",help="Run holding readers.json for the same draft (default: the source run)")
     sub.add_parser("list",help="List saved runs")
     s=sub.add_parser("status",help="Print state and review decision")
     s.add_argument("run_id")
@@ -62,14 +67,32 @@ def main(argv=None):
             print(f"Status: {state['status']}\nArtifacts: {path}")
             if mode=="mock":print("MOCK TEST ONLY — no real AI calls were made; approval disabled.")
             if args.command=="run":
-                if mode=="live":print("Review draft.txt and review.json, then approve explicitly.")
-                else:print("Inspect transcript.json, draft.txt and review.json (TEST).")
+                if mode=="live":print("Review draft.txt, review.json and readers.json (advisory), then approve explicitly.")
+                else:print("Inspect transcript.json, draft.txt, review.json and readers.json (TEST).")
             else:print("Review profile-proposals.json. Canon has not been edited.")
             return 0
         if args.command=="resume":
             path=get_run(root,args.run_id)
             state=execute(path)
             print(f"Status: {state['status']}\nArtifacts: {path}")
+            return 0
+        if args.command=="read":
+            path=new_reader_run(root,get_run(root,args.run_id))
+            print(f"Run ID: {path.name}\nSource: {args.run_id}\n",flush=True)
+            try:state=execute(path)
+            except (HarnessError,KeyboardInterrupt):
+                print(f"Resume after fixing the issue: python -m novel_harness resume {path.name}",file=sys.stderr)
+                raise
+            print(f"Status: {state['status']}\nArtifacts: {path}\nReader reports are advisory: see readers.json.")
+            return 0
+        if args.command=="revise":
+            path=new_revision_run(root,get_run(root,args.run_id),get_run(root,args.readers) if args.readers else None)
+            print(f"Run ID: {path.name}\nSource: {args.run_id}\n",flush=True)
+            try:state=execute(path)
+            except (HarnessError,KeyboardInterrupt):
+                print(f"Resume after fixing the issue: python -m novel_harness resume {path.name}",file=sys.stderr)
+                raise
+            print(f"Status: {state['status']}\nArtifacts: {path}\nCompare draft.txt with the source, read revision-changes.json, review.json and readers.json, then approve explicitly.")
             return 0
         if args.command=="list":
             runs=root/"runs"
@@ -82,6 +105,7 @@ def main(argv=None):
         if args.command=="status":
             state=json_read(get_run(root,args.run_id)/"state.json")
             print(f"{state['run_id']}\nmode={state['mode']}\nworkflow={state['workflow']}\nstatus={state['status']}\ncompleted={len(state['completed_steps'])}\nreview={state['review_decision']}")
+            if state.get("readers"):print("readers="+", ".join(f"{k}:{v}" for k,v in state["readers"].items()))
             return 0
         if args.command=="approve":
             path=get_run(root,args.run_id)

@@ -1,11 +1,17 @@
 # 실제 CLI가 설치되어 있고 각각 인증된 환경에서 --live로 실행합니다.
 [run]
 rounds = 2
-timeout_seconds = 180
+timeout_seconds = 420
 max_turns = 12
 max_prompt_chars = 80000
 narrator = "codex"
 reviewer = "claude"
+
+# 독자 유형별 담당 제공자. 독자는 원고만 읽고, 결과는 참고용이다.
+[readers]
+first = "gemini"
+serial = "codex"
+layperson = "claude"
 
 [providers.claude]
 executable = "claude"
