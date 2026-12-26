@@ -13,6 +13,25 @@ first = "gemini"
 serial = "codex"
 layperson = "claude"
 
+# 오디오북. 낭독 연출(대사별 연기 지시)을 쓰는 제공자와 합성 목소리.
+# 지문은 Supertonic, 대사는 Qwen3-TTS 화자다. 합성은 이 컴퓨터에서만 돈다.
+[audiobook]
+director = "claude"
+narrator_voice = "M1"
+narrator_speed = 1.05
+
+[audiobook.voices]
+# 문자열은 Qwen3-TTS 기본 화자다. { design = "..." }은 그 묘사로 빚은 목소리이고,
+# 합성할 때마다 음색이 조금 달라질 수 있다.
+philip = { design = "30대 한국인 남성 성우. 낮고 깊게 울리는 중저음에 부드럽고 단단한 발성, 여유 있고 차분하며 믿음직한 주인공 목소리. 발음이 또렷하고 호흡이 안정적이다." }
+claude = "Sohee"
+gemini = "Ono_Anna"
+codex = "Vivian"
+# 여러 화에 나오는 조연은 화마다 같은 목소리가 나오게 여기서 고정한다.
+# 여기 없는 인물은 낭독 연출이 쓴 인물 묘사로 그때그때 목소리를 빚는다.
+"세라 벨" = "Serena"
+"용" = "Uncle_Fu"
+
 [providers.claude]
 executable = "claude"
 model = ""

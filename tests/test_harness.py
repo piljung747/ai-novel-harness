@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from novel_harness.engine import (
-    new_run,new_reader_run,new_revision_run,spoken_lines,execute,json_read,approve,HarnessError,model_prompt,compose,
+    new_run,new_reader_run,new_revision_run,new_audiobook_run,hash_text,spoken_lines,execute,json_read,approve,HarnessError,model_prompt,compose,
     validate_output,parse_object,fake_response
 )
 from novel_harness.providers import decode_output,ProviderError,command
@@ -182,6 +182,42 @@ class HarnessTests(unittest.TestCase):
         self.assertFalse((bad/"draft.txt").exists())
         self.assertTrue((bad/"failed"/"reviser-dialogue-changed.json").exists())
         self.assertEqual(execute(bad)["status"],"review_ready")
+    def test_audiobook_directions_keep_text_and_confirmed_speakers(self):
+        src=new_run(self.root,"mock","chapter",self.brief)
+        execute(src)
+        # Approval refuses mock runs, so stand in an approved export by hand.
+        body=(src/"draft.txt").read_text(encoding="utf-8")+"\n“본문에만 있는 대사.”\n"
+        exports=self.root/"exports";exports.mkdir()
+        (exports/"001-t.txt").write_text(body,encoding="utf-8",newline="\n")
+        (exports/"001-t.json").write_text(json.dumps({"chapter_number":1,"title":"t","run_id":src.name,"draft_sha256":hash_text(body)}),encoding="utf-8")
+        calls=[]
+        def spy(stage,provider,extra):
+            calls.append(stage)
+            return fake_response(stage,provider,extra)
+        p=new_audiobook_run(self.root,1,"mock")
+        s=execute(p,mocker=spy)
+        self.assertEqual((s["status"],calls),("directions_ready",["voice-director"]))
+        d=json_read(p/"directions.json")
+        self.assertEqual([x["text"] for x in d["paragraphs"]],[x.strip() for x in body.split("\n") if x.strip()])
+        spoken=[x for x in d["paragraphs"] if x["speaker"]!="narrator"]
+        self.assertEqual([x["speaker"] for x in spoken],["claude","gemini","codex"]*2+["philip"])
+        self.assertTrue(all(x["instruct"] for x in spoken))
+        self.assertTrue(all(not x["instruct"] for x in d["paragraphs"] if x["speaker"]=="narrator"))
+        self.assertEqual(sorted(c["speaker"] for c in d["cast"]),["claude","codex","gemini","philip"])
+        def altered(change):
+            def mocker(stage,provider,extra):
+                v=json.loads(fake_response(stage,provider,extra).text);change(v)
+                t=json.dumps(v,ensure_ascii=False)
+                return type(fake_response(stage,provider,extra))(provider,None,t,t,0)
+            return mocker
+        def swap(v):v["lines"][0]["speaker"]="gemini"
+        def steal(v):v["lines"][-1]["speaker"]="codex"
+        def drop(v):v["lines"].pop()
+        def blank(v):v["lines"][0]["instruct"]=" "
+        for change in (swap,steal,drop,blank):
+            with self.assertRaises(HarnessError):execute(new_audiobook_run(self.root,1,"mock"),mocker=altered(change))
+        (exports/"001-t.txt").write_text(body+"tampered",encoding="utf-8",newline="\n")
+        with self.assertRaises(HarnessError):new_audiobook_run(self.root,1,"mock")
     def test_reader_schema(self):
         good={"reader":"first","retelling":"r","confusions":[{"quote":"q","reason":"w"}],"unknown_terms":[],"lost_interest":[],"questions":[]}
         validate_output("reader",dict(good),"gemini",("first",))

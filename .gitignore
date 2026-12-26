@@ -8,3 +8,4 @@ runs/
 exports/
 director-private/
 *.zip
+audio/

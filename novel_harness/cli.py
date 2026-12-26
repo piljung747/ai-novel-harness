@@ -1,10 +1,12 @@
 """Command-line entry point."""
 from __future__ import annotations
 import argparse
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from .engine import (
-    HarnessError, config_read, new_run, new_reader_run, new_revision_run, execute, get_run,
+    HarnessError, config_read, new_run, new_reader_run, new_revision_run, new_audiobook_run, execute, get_run,
     json_read, approve, timestamp,
 )
 from .providers import ROLES, executable
@@ -28,6 +30,14 @@ def parser():
     s=sub.add_parser("revise",help="Narrator rewrites narration once from reader reports; dialogue is kept exactly")
     s.add_argument("run_id")
     s.add_argument("--readers",metavar="RUN_ID",help="Run holding readers.json for the same draft (default: the source run)")
+    s=sub.add_parser("audiobook",help="Voice director writes acting directions for an approved chapter (no audio yet)")
+    s.add_argument("chapter",type=int,help="Chapter number of an approved export")
+    group=s.add_mutually_exclusive_group(required=True)
+    group.add_argument("--live",action="store_true",help="Call the real provider CLI; model usage may be charged")
+    group.add_argument("--mock",action="store_true",help="Use a deterministic test fixture, never synthesized")
+    s=sub.add_parser("voice",help="Synthesize an audiobook run's directions to audio/ on this computer (slow on CPU)")
+    s.add_argument("run_id")
+    s.add_argument("--limit",type=int,help="Only the first N paragraphs, for a quick listen")
     sub.add_parser("list",help="List saved runs")
     s=sub.add_parser("status",help="Print state and review decision")
     s.add_argument("run_id")
@@ -94,6 +104,31 @@ def main(argv=None):
                 raise
             print(f"Status: {state['status']}\nArtifacts: {path}\nCompare draft.txt with the source, read revision-changes.json, review.json and readers.json, then approve explicitly.")
             return 0
+        if args.command=="audiobook":
+            path=new_audiobook_run(root,args.chapter,"live" if args.live else "mock")
+            print(f"Run ID: {path.name}\nChapter: {args.chapter}\n",flush=True)
+            try:state=execute(path)
+            except (HarnessError,KeyboardInterrupt):
+                print(f"Resume after fixing the issue: python -m novel_harness resume {path.name}",file=sys.stderr)
+                raise
+            print(f"Status: {state['status']}\nArtifacts: {path}")
+            if args.mock:print("MOCK TEST ONLY — no real AI calls were made; synthesis disabled.")
+            else:print(f"Read directions.json (edit any instruct you disagree with), then: python -m novel_harness voice {path.name}")
+            return 0
+        if args.command=="voice":
+            path=get_run(root,args.run_id)
+            state=json_read(path/"state.json")
+            if state.get("workflow")!="audiobook" or state.get("status")!="directions_ready":
+                raise HarnessError("Voice needs a finished audiobook run. Run 'audiobook CHAPTER --live' first.")
+            if state["mode"]!="live":
+                raise HarnessError("Mock directions are test fixtures and are not synthesized.")
+            uv=shutil.which("uv")
+            if not uv:
+                raise HarnessError("uv not found. Synthesis needs uv to install the local speech models' Python packages.")
+            script=Path(__file__).resolve().parent.parent/"tools"/"narrate.py"
+            cmd=[uv,"run","--no-project","--python","3.12","--with","supertonic","--with","qwen-tts","python",str(script),str(path),"--root",str(root)]
+            if args.limit:cmd+=["--limit",str(args.limit)]
+            return subprocess.run(cmd,check=False).returncode
         if args.command=="list":
             runs=root/"runs"
             paths=sorted((p for p in runs.iterdir() if p.is_dir()),reverse=True) if runs.is_dir() else []
