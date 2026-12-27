@@ -22,7 +22,8 @@ CHAR_FILES = ("philip", *ROLES)
 # see published text, so they can report where the manuscript fails on its own.
 READER_DEFAULTS = {"first": "gemini", "serial": "codex", "layperson": "claude"}
 READER_TYPES = tuple(READER_DEFAULTS)
-AGENT_FILES = ("actor", "narrator", "reviewer", "profile", "reviser", "reader", *(f"reader-{k}" for k in READER_TYPES))
+AGENT_FILES = ("actor", "narrator", "reviewer", "profile", "reviser", "voice-director", "reader", *(f"reader-{k}" for k in READER_TYPES))
+PROTAGONIST = "philip"
 ID_REGEX = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}-(live|mock)$")
 SCHEMA_VERSION = 1
 
@@ -80,6 +81,8 @@ def config_read(root: Path):
         readers = c.get("readers", {})
         assert isinstance(readers, dict) and set(readers) <= set(READER_TYPES)
         assert all(v in ROLES for v in readers.values())
+        audiobook = c.get("audiobook", {})
+        assert isinstance(audiobook, dict) and audiobook.get("director", "claude") in ROLES
         for provider in ROLES:
             # Keep credentials out of config and persisted snapshots.
             assert set(p[provider]) <= {"executable", "model"}
@@ -87,7 +90,7 @@ def config_read(root: Path):
             assert isinstance(p[provider].get("model", ""), str)
         return c
     except (KeyError, ValueError, TypeError, AssertionError, tomllib.TOMLDecodeError) as exc:
-        raise HarnessError("Invalid config.toml: check rounds, timeout, providers, readers, and independent reviewer.") from exc
+        raise HarnessError("Invalid config.toml: check rounds, timeout, providers, readers, audiobook director, and independent reviewer.") from exc
 
 
 def check_brief(value: Any):
@@ -253,6 +256,59 @@ def new_reader_run(root: Path, source: Path):
     return path
 
 
+def audiobook_paragraphs(body: str, transcript: list[dict], brief: dict):
+    """Approved text as numbered paragraphs, with every speaker the records can prove.
+
+    A quoted paragraph is matched against the exact lines the actors and the director's
+    brief supplied. What stays unmatched is left for the voice director to attribute.
+    """
+    known={line:turn["character"] for turn in transcript for line in turn["dialogue"]}
+    known.update({line:PROTAGONIST for line in brief.get("protagonist_dialogue",[])})
+    out=[]
+    for n,text in enumerate((p.strip() for p in body.split("\n") if p.strip()),1):
+        spoken=re.fullmatch(r"“[^”]*”",text)
+        out.append({"n":n,"kind":"dialogue" if spoken else "narration","speaker":known.get(text[1:-1]) if spoken else None,"text":text})
+    return out
+
+
+def new_audiobook_run(root: Path, chapter: int, mode: str):
+    """A run where the voice director writes acting directions for an approved chapter.
+
+    The approved text is never changed: it is split by code, and the run only adds a
+    speaker and a delivery note to each quoted paragraph. Synthesis happens separately.
+    """
+    exports=root/"exports"
+    found=[(p,m) for p,m in ((p,json_read(p)) for p in sorted(exports.glob("*.json"))) if isinstance(m,dict) and m.get("chapter_number")==chapter]
+    if len(found)!=1:
+        raise HarnessError(f"Audiobook needs exactly one approved export for chapter {chapter}; found {len(found)}.")
+    text_path,meta=found[0][0].with_suffix(".txt"),found[0][1]
+    body=read_text(text_path)
+    if hash_text(body)!=meta.get("draft_sha256"):
+        raise HarnessError("Approved text was modified after approval.")
+    source=get_run(root,meta["run_id"])
+    src_ctx=json_read(source/"context.json")
+    cfg=config_read(root)
+    director=cfg.get("audiobook",{}).get("director","claude")
+    if mode=="live" and not executable(director,cfg["providers"]):
+        raise HarnessError(f"Missing CLI(s): {director}. Run doctor on your own computer.")
+    ctx=snapshot(root,None,cfg)
+    ctx["brief"]=src_ctx["brief"]
+    ctx["audiobook"]={
+        "source_run":meta["run_id"],"chapter_number":chapter,"title":meta.get("title",""),"export":text_path.name,"draft_sha256":meta["draft_sha256"],
+        "paragraphs":audiobook_paragraphs(body,json_read(source/"transcript.json")["turns"],src_ctx["brief"]),
+    }
+    run_id=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-"+uuid.uuid4().hex[:8]+"-"+mode
+    path=root/"runs"/run_id
+    path.mkdir(parents=True,exist_ok=False)
+    json_write(path/"context.json",ctx)
+    json_write(path/"state.json",{
+        "schema_version":SCHEMA_VERSION,"run_id":run_id,"mode":mode,"workflow":"audiobook",
+        "status":"in_progress","created_at":timestamp(),"context_sha256":hash_text(read_text(path/"context.json")),
+        "completed_steps":[],"review_decision":None,"source_run":meta["run_id"],"draft_sha256":meta["draft_sha256"]
+    })
+    return path
+
+
 @contextmanager
 def run_lock(path: Path):
     lock=path/".run.lock"
@@ -353,6 +409,24 @@ def validate_output(stage: str, value: dict, provider: str, turn_ids=()):
             string("pitch",limit=500)
             if turn_ids[0]=="serial":
                 choice("versus_previous",("better","same","worse"))
+    elif stage=="voice-director":
+        # turn_ids carries (paragraph number, confirmed speaker or None) per quoted paragraph.
+        lines=value.get("lines")
+        if not isinstance(lines,list) or not all(isinstance(l,dict) for l in lines) or [l.get("n") for l in lines]!=[n for n,_ in turn_ids]:
+            raise HarnessError("Voice directions must cover every quoted paragraph exactly once, in order")
+        for line,(n,confirmed) in zip(lines,turn_ids):
+            if not all(isinstance(line.get(k),str) and line[k].strip() and len(line[k])<=limit for k,limit in (("speaker",40),("instruct",400))):
+                raise HarnessError(f"Invalid voice direction at paragraph {n}")
+            if confirmed and line["speaker"]!=confirmed:
+                raise HarnessError(f"Voice director changed a confirmed speaker at paragraph {n}")
+            if not confirmed and line["speaker"] in ROLES:
+                raise HarnessError(f"Voice director gave an actor a line the actor never wrote at paragraph {n}")
+        cast=value.get("cast")
+        if not isinstance(cast,list) or not all(isinstance(c,dict) for c in cast) or sorted(str(c.get("speaker")) for c in cast)!=sorted({l["speaker"] for l in lines}):
+            raise HarnessError("Voice cast must list each speaking character exactly once")
+        for member in cast:
+            if member.get("voice") not in ("female","male") or not isinstance(member.get("base"),str) or not member["base"].strip() or len(member["base"])>400:
+                raise HarnessError("Invalid voice cast entry")
     elif stage=="profile":
         if string("character",limit=40)!=provider:
             raise HarnessError("Profile proposal must belong to the assigned character")
@@ -429,6 +503,9 @@ def fake_response(stage: str, provider: str, extra: dict):
         value={"decision":"ready","issues":[],"summary":"테스트용 형식 검증만 완료. 실제 AI의 검토가 아님."}
     elif stage=="reviser":
         value={**extra["narration"],"changes":["[MOCK] 테스트용. 실제 수정 아님."]}
+    elif stage=="voice-director":
+        lines=[{"n":p["n"],"speaker":p["speaker"] or PROTAGONIST,"instruct":"[MOCK] 테스트용 연기 지시. 실제 연출 아님."} for p in extra["paragraphs"] if p["kind"]=="dialogue"]
+        value={"cast":[{"speaker":s,"voice":"male" if s==PROTAGONIST else "female","base":"[MOCK] 테스트"} for s in dict.fromkeys(l["speaker"] for l in lines)],"lines":lines}
     elif stage=="reader":
         value={"reader":extra["reader"],"retelling":"[MOCK] 테스트용 다시 말하기. 실제 독자 반응이 아님.","confusions":[{"quote":"MOCK TEST","reason":"테스트용 항목"}],"unknown_terms":[],"lost_interest":[],"questions":["[MOCK] 테스트 질문"],"highlights":[{"quote":"MOCK TEST","reason":"테스트용 항목"}],"weakest":"[MOCK] 테스트","next_chapter":"unsure","next_chapter_reason":"[MOCK] 테스트","pitch":"[MOCK] 테스트"}
         if extra["reader"]=="serial":
@@ -537,6 +614,19 @@ def execute(path: Path, runner=invoke, mocker=fake_response):
                     raise HarnessError("Draft copy was modified; start a new reader run.")
                 read_as_readers(path,ctx,state,body,runner,mocker)
                 state["status"]="readers_ready"
+            elif state["workflow"]=="audiobook":
+                book=ctx["audiobook"]
+                confirmed=[(p["n"],p["speaker"]) for p in book["paragraphs"] if p["kind"]=="dialogue"]
+                provider=ctx["config"].get("audiobook",{}).get("director","claude")
+                value=step(path,ctx,state,"voice-director","voice-director",provider,{"paragraphs":book["paragraphs"]},confirmed,runner,mocker)
+                by_n={line["n"]:line for line in value["lines"]}
+                # The director may edit instruct text in this file before synthesis; do not overwrite it on resume.
+                if not (path/"directions.json").exists():
+                    json_write(path/"directions.json",{
+                        "mode":state["mode"],**{k:book[k] for k in ("chapter_number","title","source_run","export","draft_sha256")},"cast":value["cast"],
+                        "paragraphs":[{"n":p["n"],"speaker":by_n[p["n"]]["speaker"] if p["n"] in by_n else "narrator","instruct":by_n[p["n"]]["instruct"] if p["n"] in by_n else "","text":p["text"]} for p in book["paragraphs"]],
+                    })
+                state["status"]="directions_ready"
             else:
                 brief=ctx["brief"]
                 transcript=[]
